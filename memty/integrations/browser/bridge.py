@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import http.client
 import threading
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -35,7 +36,6 @@ import signal
 import subprocess
 import sys
 import time
-from urllib import request as urlrequest
 from urllib.parse import parse_qs, urlsplit
 
 from ...context.privacy import LocalRoutingRequired
@@ -232,6 +232,7 @@ class BridgeServer(ThreadingHTTPServer):
         self.ledger = ledger
         self.token = token
         self.db = db or getattr(ledger, "path", None)
+        self.instance_id = secrets.token_hex(16)
         self.pair_lock = threading.Lock()
         self.allowed_origins = {o.rstrip("/") for o in (allowed_origins or [])}
         self.quiet = quiet
@@ -370,7 +371,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 user = getattr(self.server.ledger, "user_id", "local")
                 self._send(HTTPStatus.OK, {"vault": vault_identity(self.server.db),
                                            "user": user if isinstance(user, str) else "local",
-                                           "pid": os.getpid()})
+                                           "pid": os.getpid(),
+                                           "instance": self.server.instance_id})
             elif url.path == "/facts":
                 self._list_facts(query)
             elif url.path == "/namespaces":
@@ -408,6 +410,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 self._delete(body)
             elif url.path == "/facts/delete-all":
                 self._delete_all(body)
+            elif url.path == "/shutdown":
+                self._shutdown(body)
             else:
                 self._error(HTTPStatus.NOT_FOUND, "not_found", "Unknown route.")
         except ValueError as error:
@@ -610,6 +614,21 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 deleted += 1
         self._send(HTTPStatus.OK, {"namespace": namespace, "deleted": deleted})
 
+    def _shutdown(self, body: dict) -> None:
+        if self.headers.get("Origin") is not None:
+            self._error(HTTPStatus.FORBIDDEN, "origin_not_allowed",
+                        "Bridge shutdown is only allowed from the local CLI.")
+            return
+        expected_instance = body.get("instance")
+        if expected_instance is not None and not hmac.compare_digest(
+                str(expected_instance), self.server.instance_id):
+            self._error(HTTPStatus.CONFLICT, "instance_mismatch",
+                        "Bridge instance does not match the caller's state.")
+            return
+        self._send(HTTPStatus.OK, {"stopping": True, "pid": os.getpid(),
+                                   "instance": self.server.instance_id})
+        threading.Thread(target=self.server.shutdown, daemon=True).start()
+
     def _save(self, body: dict) -> None:
         namespace = str(body.get("namespace", "")).strip()
         facts = body.get("facts")
@@ -660,25 +679,98 @@ class BridgeHandler(BaseHTTPRequestHandler):
 
 
 # ---------------------------------------------------------------------------
+def _loopback_json(method: str, port: int, path: str, *, headers: dict[str, str] | None = None,
+                   body: dict | None = None, timeout: float = 1.0) -> tuple[int, dict | None]:
+    """Call the loopback bridge directly, bypassing any HTTP_PROXY environment variables."""
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    try:
+        req_headers = {"Host": f"127.0.0.1:{port}", **(headers or {})}
+        payload = None
+        if body is not None:
+            payload = json.dumps(body).encode("utf-8")
+            req_headers["Content-Type"] = "application/json"
+        conn.request(method, path, body=payload, headers=req_headers)
+        response = conn.getresponse()
+        raw = response.read()
+        try:
+            parsed = json.loads(raw) if raw else None
+        except ValueError:
+            parsed = None
+        return response.status, parsed if isinstance(parsed, dict) else None
+    finally:
+        conn.close()
+
+
 def health(port: int, timeout: float = 1.0) -> bool:
     try:
-        with urlrequest.urlopen(f"http://127.0.0.1:{port}/health", timeout=timeout) as response:
-            return json.loads(response.read()).get("service") == "memty"
-    except (OSError, ValueError):
+        status, body = _loopback_json("GET", port, "/health", timeout=timeout)
+        return status == HTTPStatus.OK and isinstance(body, dict) and body.get("service") == "memty"
+    except (OSError, http.client.HTTPException, ValueError):
         return False
+
+
+def _probe_bridge(db, port: int, timeout: float = 1.0) -> tuple[str, dict | None]:
+    """Classify what is listening on ``port`` relative to ``db``."""
+    try:
+        status, body = _loopback_json("GET", port, "/health", timeout=timeout)
+    except (OSError, http.client.HTTPException, ValueError):
+        return "not_running", None
+    if status != HTTPStatus.OK or not isinstance(body, dict) or body.get("service") != "memty":
+        return "occupied_port", None
+    try:
+        token = token_path(db).read_text(encoding="utf-8").strip()
+    except OSError:
+        return "missing_token", None
+    if not token:
+        return "missing_token", None
+    try:
+        id_status, id_body = _loopback_json(
+            "GET", port, "/identity", headers={"Authorization": "Bearer " + token}, timeout=timeout)
+    except (OSError, http.client.HTTPException, ValueError):
+        return "not_running", None
+    if id_status == HTTPStatus.NOT_FOUND:
+        return "older_bridge", None
+    if id_status in (HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN) or not isinstance(id_body, dict):
+        return "foreign_vault", None
+    if id_status != HTTPStatus.OK:
+        return "identity_error", id_body
+    if id_body.get("vault") != vault_identity(db):
+        return "foreign_vault", id_body
+    return "verified", id_body
 
 
 def bridge_identity(db, port: int, timeout: float = 1.0) -> dict | None:
     """Verify a running bridge using the existing vault's pairing token."""
+    status, body = _probe_bridge(db, port, timeout=timeout)
+    return body if status == "verified" else None
+
+
+def _write_state(db: str | Path, state: dict) -> None:
+    path = state_path(db)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(path.name + f".{os.getpid()}.tmp")
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        json.dump(state, stream)
+    os.replace(temp, path)
+
+
+def _unlink_state_if_matches(db: str | Path, *, instance: str | None = None, pid: int | None = None) -> None:
+    path = state_path(db)
     try:
-        token = token_path(db).read_text(encoding="utf-8").strip()
-        req = urlrequest.Request(f"http://127.0.0.1:{port}/identity",
-                                 headers={"Authorization": "Bearer " + token})
-        with urlrequest.urlopen(req, timeout=timeout) as response:
-            body = json.loads(response.read())
-        return body if body.get("vault") == vault_identity(db) else None
-    except (OSError, ValueError, TypeError, AttributeError):
-        return None
+        current = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if not isinstance(current, dict):
+        return
+    if instance is not None and current.get("instance") not in (None, instance):
+        return
+    if pid is not None and current.get("pid") != pid:
+        return
+    try:
+        path.unlink()
+    except OSError:
+        pass
 
 
 def serve(db, user_id, *, port: int = DEFAULT_PORT, allowed_origins=None, quiet=True) -> None:
@@ -687,16 +779,19 @@ def serve(db, user_id, *, port: int = DEFAULT_PORT, allowed_origins=None, quiet=
     ledger = DaemonLedger(db, user_id)  # Shares the one memtyd process with MCP and CLI.
     with BridgeServer(ledger, token, port=port, allowed_origins=allowed_origins, quiet=quiet,
                       db=db) as server:
-        state_path(db).write_text(json.dumps({"pid": os.getpid(), "port": server.port}), encoding="utf-8")
+        _write_state(db, {
+            "pid": os.getpid(),
+            "port": server.port,
+            "vault": vault_identity(db),
+            "user": user_id,
+            "instance": server.instance_id,
+        })
         try:
             server.serve_forever()
         except KeyboardInterrupt:
             pass
         finally:
-            try:
-                state_path(db).unlink()
-            except OSError:
-                pass
+            _unlink_state_if_matches(db, instance=server.instance_id, pid=os.getpid())
 
 
 def start_background(db, user_id, *, port: int = DEFAULT_PORT, allowed_origins=None) -> dict:
@@ -752,16 +847,96 @@ def _log_tail(path: Path, lines: int = 15) -> str:
 
 
 def stop_background(db) -> dict:
+    path = state_path(db)
     try:
-        state = json.loads(state_path(db).read_text(encoding="utf-8"))
-        # A stale state file's pid may now belong to an unrelated process.
-        if not health(int(state["port"])):
+        state = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(state, dict):
             return {"stopped": False, "reason": "not_running"}
-        os.kill(int(state["pid"]), signal.SIGTERM)
-    except (OSError, ValueError, KeyError):
+        port = int(state["port"])
+        pid = int(state["pid"])
+    except (OSError, ValueError, TypeError, KeyError):
         return {"stopped": False, "reason": "not_running"}
+
+    status, identity = _probe_bridge(db, port)
+    if status == "not_running":
+        _unlink_state_if_matches(db, instance=state.get("instance"), pid=pid)
+        return {"stopped": False, "reason": "not_running", "stale_state_cleaned": True}
+    if status == "occupied_port":
+        return {
+            "stopped": False,
+            "reason": "occupied_port",
+            "port": port,
+            "message": f"Port 127.0.0.1:{port} is used by a non-Memty service; did not signal PID {pid}. "
+                       f"Inspect and stop the process listening on port {port} manually.",
+        }
+    if status == "older_bridge":
+        return {
+            "stopped": False,
+            "reason": "older_bridge",
+            "port": port,
+            "message": f"The Memty bridge on 127.0.0.1:{port} is an older version without /identity "
+                       f"verification; did not signal PID {pid}. Stop that older bridge process "
+                       f"manually, then restart with `memty serve --autostart`.",
+        }
+    if status in {"foreign_vault", "missing_token", "identity_error"}:
+        return {
+            "stopped": False,
+            "reason": "foreign_vault",
+            "port": port,
+            "message": f"The service on 127.0.0.1:{port} could not be authenticated for this vault "
+                       f"(it may serve another vault); did not signal PID {pid}. "
+                       f"Run `memty --db <that vault> serve --stop` or stop port {port} manually.",
+        }
+
+    assert identity is not None
+    if state.get("vault") and state["vault"] != identity.get("vault"):
+        return {
+            "stopped": False,
+            "reason": "vault_mismatch",
+            "port": port,
+            "message": f"Stale bridge state for port {port} does not match the running vault; "
+                       f"did not signal PID {pid}.",
+        }
+    if identity.get("pid") != pid:
+        return {
+            "stopped": False,
+            "reason": "pid_mismatch",
+            "port": port,
+            "state_pid": pid,
+            "running_pid": identity.get("pid"),
+            "message": f"Stale bridge state lists PID {pid}, but the verified bridge on 127.0.0.1:{port} "
+                       f"is PID {identity.get('pid')}; did not signal PID {pid}.",
+        }
+    if state.get("instance") and identity.get("instance") and state["instance"] != identity["instance"]:
+        return {
+            "stopped": False,
+            "reason": "instance_mismatch",
+            "port": port,
+            "message": f"Stale bridge state instance does not match the bridge on 127.0.0.1:{port}; "
+                       f"did not signal PID {pid}.",
+        }
+
+    # Authenticated shutdown via loopback HTTP first; fall back to verified-PID signal
+    # only if the verified bridge does not yet implement POST /shutdown.
+    shutdown_supported = False
     try:
-        state_path(db).unlink()
-    except OSError:
-        pass
-    return {"stopped": True, "pid": state["pid"]}
+        token = token_path(db).read_text(encoding="utf-8").strip()
+        req_body = {"instance": identity["instance"]} if identity.get("instance") else {}
+        shut_status, _ = _loopback_json(
+            "POST", port, "/shutdown",
+            headers={"Authorization": "Bearer " + token}, body=req_body, timeout=2.0)
+        shutdown_supported = shut_status == HTTPStatus.OK
+    except (OSError, http.client.HTTPException, ValueError):
+        shutdown_supported = False
+
+    if not shutdown_supported:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            return {"stopped": False, "reason": "not_running"}
+
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline and health(port, timeout=0.3):
+        time.sleep(0.05)
+    _unlink_state_if_matches(db, instance=state.get("instance"), pid=pid)
+    return {"stopped": True, "pid": pid}

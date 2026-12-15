@@ -746,5 +746,189 @@ class ClipTests(unittest.TestCase):
                 clipboard.copy_text("x")
 
 
+class StopBackgroundSafetyTests(unittest.TestCase):
+    """stop_background must never signal an unrelated process on stale or foreign state."""
+
+    @staticmethod
+    def _start_stub(handler_cls):
+        from http.server import ThreadingHTTPServer
+        server = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        return server, server.server_address[1]
+
+    def test_refuses_to_kill_on_stale_pid_foreign_vault_older_bridge_or_occupied_port(self):
+        from http.server import BaseHTTPRequestHandler
+        from memty.integrations.browser.bridge import (
+            _write_state, health, state_path, stop_background, vault_identity,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mine = Path(tmp) / "mine.sqlite3"
+            other = Path(tmp) / "other.sqlite3"
+            load_or_create_token(mine)
+            other_token = load_or_create_token(other)
+
+            # 1. Dead port cleans stale state and never calls os.kill.
+            _write_state(mine, {"pid": 999999, "port": 1, "vault": vault_identity(mine)})
+            with patch("memty.integrations.browser.bridge.os.kill",
+                       side_effect=AssertionError("os.kill called on dead port")):
+                res = stop_background(mine)
+            self.assertEqual(res["reason"], "not_running")
+            self.assertFalse(state_path(mine).exists())
+
+            # 2. Foreign vault bridge on the saved port.
+            foreign_srv = BridgeServer(PerCallLedger(other), other_token, port=0, db=other)
+            threading.Thread(target=foreign_srv.serve_forever, daemon=True).start()
+            try:
+                _write_state(mine, {"pid": 999999, "port": foreign_srv.port, "vault": vault_identity(mine)})
+                with patch("memty.integrations.browser.bridge.os.kill",
+                           side_effect=AssertionError("os.kill called on foreign vault")):
+                    res = stop_background(mine)
+                self.assertEqual((res["stopped"], res["reason"]), (False, "foreign_vault"))
+                self.assertIn("another vault", res["message"])
+            finally:
+                foreign_srv.shutdown()
+                foreign_srv.server_close()
+
+            # 3. Verified bridge for *our* vault, but state file has a stale/reused PID or instance.
+            my_token = load_or_create_token(mine)
+            my_srv = BridgeServer(PerCallLedger(mine), my_token, port=0, db=mine)
+            threading.Thread(target=my_srv.serve_forever, daemon=True).start()
+            try:
+                _write_state(mine, {"pid": 999999, "port": my_srv.port,
+                                    "vault": vault_identity(mine), "instance": my_srv.instance_id})
+                with patch("memty.integrations.browser.bridge.os.kill",
+                           side_effect=AssertionError("os.kill called on mismatched PID")):
+                    res = stop_background(mine)
+                self.assertEqual((res["stopped"], res["reason"]), (False, "pid_mismatch"))
+                self.assertTrue(health(my_srv.port))
+
+                # Matching pid, wrong instance.
+                _write_state(mine, {"pid": os.getpid(), "port": my_srv.port,
+                                    "vault": vault_identity(mine), "instance": "stale-instance"})
+                with patch("memty.integrations.browser.bridge.os.kill",
+                           side_effect=AssertionError("os.kill called on mismatched instance")):
+                    res = stop_background(mine)
+                self.assertEqual((res["stopped"], res["reason"]), (False, "instance_mismatch"))
+                self.assertTrue(health(my_srv.port))
+
+                # Extension origins cannot shut down the bridge via HTTP.
+                conn = http.client.HTTPConnection("127.0.0.1", my_srv.port, timeout=5)
+                conn.request("POST", "/shutdown", body=b"{}", headers={
+                    "Host": f"127.0.0.1:{my_srv.port}", "Origin": EXT,
+                    "Authorization": "Bearer " + my_token, "Content-Type": "application/json"})
+                self.assertEqual(conn.getresponse().status, 403)
+                conn.close()
+
+                # Matching pid + vault + instance stops cleanly via authenticated /shutdown.
+                _write_state(mine, {"pid": os.getpid(), "port": my_srv.port,
+                                    "vault": vault_identity(mine), "instance": my_srv.instance_id})
+                with patch("memty.integrations.browser.bridge.os.kill",
+                           side_effect=AssertionError("should stop cleanly via /shutdown")):
+                    res = stop_background(mine)
+                self.assertEqual(res, {"stopped": True, "pid": os.getpid()})
+                self.assertFalse(health(my_srv.port))
+                self.assertFalse(state_path(mine).exists())
+            finally:
+                my_srv.shutdown()
+                my_srv.server_close()
+
+            # 4. Older bridge (healthy on /health, 404 on /identity).
+            class OlderBridge(BaseHTTPRequestHandler):
+                def log_message(self, *args): pass
+                def do_GET(self):
+                    if self.path == "/health":
+                        body = b'{"ok":true,"service":"memty"}'
+                        self.send_response(200)
+                    else:
+                        body = b'{"error":"not_found","message":"Unknown route."}'
+                        self.send_response(404)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+            older_srv, older_port = self._start_stub(OlderBridge)
+            try:
+                _write_state(mine, {"pid": 999999, "port": older_port})
+                with patch("memty.integrations.browser.bridge.os.kill",
+                           side_effect=AssertionError("os.kill called on older bridge")):
+                    res = stop_background(mine)
+                self.assertEqual((res["stopped"], res["reason"]), (False, "older_bridge"))
+                self.assertIn("older version", res["message"])
+            finally:
+                older_srv.shutdown()
+                older_srv.server_close()
+
+            # 5. Occupied port (non-Memty service).
+            class OtherApp(BaseHTTPRequestHandler):
+                def log_message(self, *args): pass
+                def do_GET(self):
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"not memty")
+
+            other_srv, other_port = self._start_stub(OtherApp)
+            try:
+                _write_state(mine, {"pid": 999999, "port": other_port})
+                with patch("memty.integrations.browser.bridge.os.kill",
+                           side_effect=AssertionError("os.kill called on occupied port")):
+                    res = stop_background(mine)
+                self.assertEqual((res["stopped"], res["reason"]), (False, "occupied_port"))
+                self.assertIn("non-Memty service", res["message"])
+            finally:
+                other_srv.shutdown()
+                other_srv.server_close()
+
+    def test_falls_back_to_verified_pid_when_bridge_lacks_shutdown_route(self):
+        from http.server import BaseHTTPRequestHandler
+        from memty.integrations.browser.bridge import _write_state, stop_background, vault_identity
+        import signal
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mine = Path(tmp) / "mine.sqlite3"
+            load_or_create_token(mine)
+            expected_vault = vault_identity(mine)
+            verified_pid = 424242
+
+            class LegacyIdentityBridge(BaseHTTPRequestHandler):
+                def log_message(self, *args): pass
+                def do_GET(self):
+                    if self.path == "/health":
+                        body = b'{"ok":true,"service":"memty"}'
+                        self.send_response(200)
+                    elif self.path == "/identity":
+                        body = json.dumps({"vault": expected_vault, "user": "local",
+                                           "pid": verified_pid}).encode()
+                        self.send_response(200)
+                    else:
+                        body = b'{"error":"not_found"}'
+                        self.send_response(404)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                def do_POST(self):
+                    body = b'{"error":"not_found"}'
+                    self.send_response(404)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+            srv, port = self._start_stub(LegacyIdentityBridge)
+            try:
+                _write_state(mine, {"pid": verified_pid, "port": port, "vault": expected_vault})
+                with patch("memty.integrations.browser.bridge.os.kill") as mock_kill, \
+                        patch("memty.integrations.browser.bridge.health", side_effect=[False]):
+                    res = stop_background(mine)
+                mock_kill.assert_called_once_with(verified_pid, signal.SIGTERM)
+                self.assertEqual(res, {"stopped": True, "pid": verified_pid})
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+
 if __name__ == "__main__":
     unittest.main()
