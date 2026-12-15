@@ -491,6 +491,21 @@ class CliAndMcpTests(unittest.TestCase):
         self.assertEqual((receipt["channel"], receipt["client"]), ("mcp", "cursor"))
         self.assertIn("Inbox is empty", self.memty("inbox"))
 
+    def test_rescan_command_reports_counts_without_printing_values(self):
+        from contextlib import closing
+        import sqlite3
+        self.memty("remember", "work.project", "admin_password", "Tr0ub4dor&3")
+        self.memty("remember", "work.project", "editor", "VS Code")
+        with closing(sqlite3.connect(self.db)) as raw:
+            raw.execute("UPDATE atomic_facts SET sensitivity='PUBLIC' WHERE slot='admin_password'")
+            raw.commit()
+        out = self.memty("rescan")
+        self.assertIn("escalated 1 fact(s) to SECRET", out)
+        self.assertNotIn("Tr0ub4dor&3", out)
+        again = json.loads(self.memty("rescan", "--json"))
+        self.assertEqual(again["escalated"], 0)
+        self.assertEqual(again["scanned"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

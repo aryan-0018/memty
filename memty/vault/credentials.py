@@ -25,6 +25,10 @@ from __future__ import annotations
 
 import re
 
+# Bump whenever credential detection rules expand so existing vaults re-scan
+# active facts once on open and escalate newly matched secrets to SECRET.
+CREDENTIAL_DETECTOR_VERSION = 2
+
 _PATTERNS = [
     re.compile(r"\bsk-(?:proj-|ant-[a-z0-9]+-|live-|test-)?[A-Za-z0-9_-]{20,}"),     # OpenAI / Anthropic
     re.compile(r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}"),                     # Stripe secret keys

@@ -4,6 +4,7 @@ All notable changes to the `memty` package. This project follows [Semantic Versi
 
 ## 0.2.2 (unreleased)
 
+- Re-scan existing active facts once on upgrade when the credential detector updates (escalating pre-upgrade titled passwords/keys to `SECRET` without altering values, history, or context grouping), and add `memty rescan` to run the scan on demand without printing values.
 - Restrict unclassified summaries to local providers and respect provider restrictions when including them. Forgetting a fact also deletes its namespace summary and compacts its search index.
 - Require MCP SDK 1.30 or newer within the 1.x line, incorporating upstream security fixes.
 - Add a confirmed Delete all action for facts in the selected namespace.

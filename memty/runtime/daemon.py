@@ -21,7 +21,7 @@ from ..vault.ledger import LockedSlot, MemtyLedger, TombstonedSlot
 METHODS = frozenset({"record", "record_context", "find", "forget", "context", "context_selected", "stats", "list", "set_summary", "summary",
                      "summarize_namespace", "set_constraint", "list_constraints", "delete_constraint",
                      "archive_raw", "drill_down", "history", "propose", "proposals",
-                     "resolve_proposal", "log_receipt", "receipts", "report"})
+                     "resolve_proposal", "log_receipt", "receipts", "report", "rescan_credentials"})
 MAX_MESSAGE = 16 * 1024 * 1024
 _children = []
 

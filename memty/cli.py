@@ -451,6 +451,9 @@ def main() -> None:
     report.add_argument("--days", type=float, help="only the last N days")
     report.add_argument("--json", action="store_true")
 
+    rescan = commands.add_parser("rescan", help="re-scan active facts for credentials and escalate matches to SECRET")
+    rescan.add_argument("--json", action="store_true")
+
     args = parser.parse_args()
     if args.command == "connect":
         from .integrations.mcp.connect import connect_clients
@@ -551,6 +554,13 @@ def main() -> None:
                 "namespace": args.namespace, "rule_id": args.rule_id})
     elif args.command == "stats":
         _print(ledger.stats())
+    elif args.command == "rescan":
+        result = ledger.rescan_credentials()
+        if args.json:
+            _print(result)
+        else:
+            print(f"Scanned {result['scanned']} active fact(s); "
+                  f"escalated {result['escalated']} fact(s) to SECRET.")
     elif args.command == "raw-add":
         _print({"raw_id": ledger.archive_raw(args.namespace, args.content)})
     elif args.command == "raw-get":

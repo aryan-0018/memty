@@ -351,6 +351,52 @@ class CredentialTests(VaultCase):
         with self.assertRaises(LocalRoutingRequired):
             self.ledger.context_selected("work.project", ids, provider="chatgpt")
 
+    def test_upgrade_rescans_existing_facts_once_and_preserves_metadata(self):
+        from unittest.mock import patch
+        self.ledger.record("work.project", "editor", "VS Code", verification_state="USER_CONFIRMED")
+        self.ledger.record("work.project", "client", CONFIDENTIAL_VALUE, sensitivity="CONFIDENTIAL")
+        self.ledger.record("work.project", "deleted_secret", "old", verification_state="USER_CONFIRMED")
+        self.ledger.forget("work.project", "deleted_secret")
+        self.ledger.record("work.project", "admin_password__c012345678900", "Initial",
+                           verification_state="USER_CONFIRMED", source_id="save_0123456789abcdef01234567")
+        self.ledger.record("work.project", "admin_password__c012345678900", "Tr0ub4dor&3",
+                           verification_state="USER_CONFIRMED", source_id="save_0123456789abcdef01234567")
+        before = self.ledger.find("work.project", "admin_password__c012345678900")
+        before_history = self.ledger.history("work.project", "admin_password__c012345678900")
+        self.ledger.close()
+
+        # Simulate a vault written by an older detector where titled passwords were stored as PUBLIC.
+        with closing(sqlite3.connect(self.db)) as raw:
+            raw.execute("UPDATE atomic_facts SET sensitivity='PUBLIC' WHERE slot='admin_password__c012345678900'")
+            raw.execute("UPDATE atomic_facts SET value='Tr0ub4dor&3' WHERE slot='deleted_secret' AND tombstone=1")
+            raw.execute("DELETE FROM vault_meta WHERE key='credential_detector_version:local'")
+            raw.commit()
+
+        reopened = MemtyLedger(self.db)
+        try:
+            escalated = reopened.find("work.project", "admin_password__c012345678900")
+            self.assertEqual(escalated["sensitivity"], "SECRET")
+            self.assertEqual(escalated["value"], before["value"])
+            self.assertEqual(escalated["slot"], before["slot"])
+            self.assertEqual(escalated["version"], before["version"])
+            self.assertEqual(escalated["source_id"], before["source_id"])
+            self.assertEqual(escalated["updated_at"], before["updated_at"])
+            self.assertEqual([h["value"] for h in reopened.history("work.project", "admin_password__c012345678900")],
+                             [h["value"] for h in before_history])
+            self.assertEqual(reopened.find("work.project", "editor")["sensitivity"], "PUBLIC")
+            self.assertEqual(reopened.find("work.project", "client")["sensitivity"], "CONFIDENTIAL")
+            tombstone = reopened.find("work.project", "deleted_secret")
+            self.assertTrue(tombstone["tombstone"])
+            self.assertEqual(tombstone["sensitivity"], "PUBLIC")
+        finally:
+            reopened.close()
+
+        # Opening again at the same detector version does not re-scan every fact.
+        with patch("memty.vault.ledger.looks_like_credential",
+                   side_effect=AssertionError("unexpected rescan on subsequent open")):
+            again = MemtyLedger(self.db)
+            again.close()
+
     def test_extraction_flags_a_password_named_only_in_the_title(self):
         from memty.extraction.atomic_facts import extract_facts
         facts = extract_facts("- Editor: VS Code\n- Admin password: Tr0ub4dor&3\n")["facts"]
