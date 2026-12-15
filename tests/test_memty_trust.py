@@ -491,6 +491,94 @@ class CliAndMcpTests(unittest.TestCase):
         self.assertEqual((receipt["channel"], receipt["client"]), ("mcp", "cursor"))
         self.assertIn("Inbox is empty", self.memty("inbox"))
 
+    def test_mcp_sync_queues_confirmed_overwrites_and_deletions_by_default(self):
+        self.memty("remember", "project.api", "cache_engine", "Redis",
+                   "--raw", "We selected Redis after benchmarking latency.")
+        self.memty("remember", "project.api", "cache_engine", "Redis 7",
+                   "--raw", "We selected Redis after benchmarking latency.")
+
+        async def exercise():
+            params = StdioServerParameters(command=sys.executable, args=["-m", "memty", "mcp"], env=self.env)
+            async with stdio_client(params) as (reader, writer):
+                async with ClientSession(reader, writer,
+                                         client_info=Implementation(name="claude-code", version="1.0")) as session:
+                    await session.initialize()
+                    # New slot via remember -> EXTRACTED (never USER_CONFIRMED)
+                    new_fact = await session.call_tool("memty_sync", {
+                        "namespace": "project.api", "action": "remember",
+                        "slot": "queue", "value": "RabbitMQ"})
+                    new_body = json.loads(new_fact.content[0].text)
+                    self.assertEqual(new_body["status"], "applied")
+                    self.assertEqual(new_body["verification_state"], "EXTRACTED")
+
+                    # Overwrite USER_CONFIRMED via remember -> queued
+                    overwrite = await session.call_tool("memty_sync", {
+                        "namespace": "project.api", "action": "remember",
+                        "slot": "cache_engine", "value": "Memcached"})
+                    ow_body = json.loads(overwrite.content[0].text)
+                    self.assertEqual(ow_body["status"], "pending_review")
+
+                    # Batch set_slots -> new slot EXTRACTED, existing USER_CONFIRMED queued
+                    batch = await session.call_tool("memty_sync", {
+                        "namespace": "project.api",
+                        "set_slots": {"runtime": "Python 3.12", "cache_engine": "Valkey"}})
+                    batch_body = json.loads(batch.content[0].text)
+                    self.assertEqual(batch_body["saved"], ["runtime"])
+                    self.assertEqual(len(batch_body["pending_review"]), 1)
+                    self.assertEqual(batch_body["pending_review"][0]["slot"], "cache_engine")
+
+                    # Forget -> queued deletion, nothing purged yet
+                    forget = await session.call_tool("memty_sync", {
+                        "namespace": "project.api", "action": "forget", "slot": "cache_engine"})
+                    forget_body = json.loads(forget.content[0].text)
+                    self.assertEqual(forget_body["status"], "pending_review")
+                    self.assertEqual(forget_body["action"], "delete")
+
+        asyncio.run(exercise())
+        facts = {item["slot"]: item for item in json.loads(self.memty("list", "--namespace", "project.api"))}
+        self.assertEqual(facts["queue"]["verification_state"], "EXTRACTED")
+        self.assertEqual(facts["runtime"]["verification_state"], "EXTRACTED")
+        self.assertEqual(facts["cache_engine"]["value"], "Redis 7")
+        self.assertEqual(facts["cache_engine"]["verification_state"], "USER_CONFIRMED")
+        history = json.loads(self.memty("history", "project.api", "cache_engine"))
+        self.assertEqual([h["value"] for h in history], ["Redis", "Redis 7"])
+        inbox = self.memty("inbox")
+        self.assertIn("=> (DELETE) (Proposed by Claude Code)", inbox)
+        proposal_id = inbox.split("]", 1)[0].lstrip("[")
+        self.assertIn("approved deletion", self.memty("approve", proposal_id))
+        after = {item["slot"]: item for item in json.loads(self.memty("list", "--namespace", "project.api"))}
+        self.assertNotIn("cache_engine", after)
+        # Raw source is not purged by an agent-proposed deletion.
+        raw_id = facts["cache_engine"]["source_id"]
+        self.assertIn("Redis", self.memty("raw-get", raw_id))
+
+    def test_mcp_direct_writes_opt_in_restores_direct_overwrite_and_purge(self):
+        self.memty("remember", "project.api", "cache_engine", "Redis",
+                   "--raw", "Raw Redis justification")
+        env = dict(self.env, MEMTY_MCP_DIRECT_WRITES="1")
+
+        async def exercise():
+            params = StdioServerParameters(command=sys.executable, args=["-m", "memty", "mcp"], env=env)
+            async with stdio_client(params) as (reader, writer):
+                async with ClientSession(reader, writer) as session:
+                    await session.initialize()
+                    res = await session.call_tool("memty_sync", {
+                        "namespace": "project.api", "action": "remember",
+                        "slot": "cache_engine", "value": "Valkey"})
+                    self.assertEqual(json.loads(res.content[0].text)["status"], "saved")
+                    batch = await session.call_tool("memty_sync", {
+                        "namespace": "project.api", "set_slots": {"runtime": "Python 3.12"}})
+                    self.assertEqual(json.loads(batch.content[0].text)["saved"], ["runtime"])
+                    gone = await session.call_tool("memty_sync", {
+                        "namespace": "project.api", "action": "forget", "slot": "cache_engine"})
+                    self.assertEqual(json.loads(gone.content[0].text)["status"], "forgotten")
+
+        asyncio.run(exercise())
+        self.assertIn("Inbox is empty", self.memty("inbox"))
+        facts = {item["slot"]: item for item in json.loads(self.memty("list", "--namespace", "project.api"))}
+        self.assertEqual(facts["runtime"]["verification_state"], "USER_CONFIRMED")
+        self.assertNotIn("cache_engine", facts)
+
 
 if __name__ == "__main__":
     unittest.main()

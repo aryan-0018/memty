@@ -136,9 +136,11 @@ Memty never edits another app's settings file itself. Each change goes through t
 
 Restart each client afterwards. The MCP server offers three tools:
 
-- **`memty_sync`** recalls a capsule of up to 120 tokens for a namespace. On your explicit request, it also saves facts.
+- **`memty_sync`** recalls a capsule of up to 120 tokens for a namespace. On your explicit request, it can also save new slots as `EXTRACTED` (never `USER_CONFIRMED`), queue updates to existing or deleted slots in `memty inbox`, and queue deletions in `memty inbox`.
 - **`memty_propose`** lets an agent suggest a fact it learned. New facts are saved as extracted; changes to existing facts wait in `memty inbox`.
 - **`memty_drill`** reads archived source text, and only for a genuinely local model.
+
+MCP trust model: by default, MCP agents can read privacy-filtered memory directly and add brand-new slots as `EXTRACTED`, while any overwrite of an existing slot, restoration of a deleted slot, or `forget` deletion waits in `memty inbox` for your approval (`memty approve`). This protects confirmed memory from prompt-injected tool calls. If you explicitly want agents to overwrite confirmed facts and purge memory without approval, set `MEMTY_MCP_DIRECT_WRITES=1` (or pass `--direct-writes` to `memty connect`)—only do this if you trust every connected client and the files/web pages it reads.
 
 MCP clients are treated as cloud providers, so the privacy gate applies. Clients don't load memory on their own: ask the assistant to call `memty_sync`, or add that instruction to the client's agent settings.
 
@@ -177,6 +179,7 @@ Run `memty --help` for every option.
 | `--db` or `MEMTY_VAULT_PATH` | `~/.memty/ledger.sqlite3` | Where your vault lives |
 | `--user` or `MEMTY_USER` | `local` | User inside the vault |
 | `MEMTY_PROVIDER` | `mcp` (treated as cloud) | How MCP clients are treated by the privacy gate |
+| `MEMTY_MCP_DIRECT_WRITES` | unset (review-first) | Set to `1` to let MCP `memty_sync` overwrite confirmed facts and purge directly (risk: prompt injection) |
 | `MEMTY_OLLAMA_MODEL` | not set | Use a local Ollama model to extract facts |
 
 ## Python API

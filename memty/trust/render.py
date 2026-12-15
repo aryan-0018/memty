@@ -49,8 +49,9 @@ def format_inbox(proposals: list[dict[str, Any]]) -> str:
                   else json.dumps(item["previous_value"], ensure_ascii=False)
                   if item["previous_value"] is not None else "(new)")
         lock = " [confirmed]" if item["previous_state"] in {"USER_CONFIRMED", "SPEC_LOCKED"} else ""
+        after = "(DELETE)" if item.get("action") == "DELETE" else json.dumps(item["value"], ensure_ascii=False)
         lines.append(f"[{item['id']}] {item['namespace']} -> {item['slot']}: {before}{lock} => "
-                     f"{json.dumps(item['value'], ensure_ascii=False)} "
+                     f"{after} "
                      f"(Proposed by {display_name(item['proposed_by'])})")
         if item.get("reason"):
             lines.append(f"      why: {item['reason']}")

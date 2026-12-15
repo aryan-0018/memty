@@ -32,8 +32,11 @@ SERVER_NAME = "memty"
 CLIENTS = ("Claude Desktop", "Claude Code", "Codex CLI", "VS Code", "Cursor", "Windsurf")
 
 
-def server_entry(executable: str | None = None) -> dict:
-    return {"command": executable or sys.executable, "args": ["-m", "memty", "mcp"]}
+def server_entry(executable: str | None = None, *, direct_writes: bool = False) -> dict:
+    entry: dict = {"command": executable or sys.executable, "args": ["-m", "memty", "mcp"]}
+    if direct_writes:
+        entry["env"] = {"MEMTY_MCP_DIRECT_WRITES": "1"}
+    return entry
 
 
 def _claude_desktop_path(home: Path) -> Path:
@@ -130,7 +133,8 @@ def _codex_entry(codex_cli: str | None):
 
 
 def _connect_codex(path: Path, entry: dict, codex_cli: str | None, dry_run: bool) -> dict:
-    command = [codex_cli or "codex", "mcp", "add", SERVER_NAME, "--", entry["command"], *entry["args"]]
+    env_flags = [flag for key, val in (entry.get("env") or {}).items() for flag in ("--env", f"{key}={val}")]
+    command = [codex_cli or "codex", "mcp", "add", SERVER_NAME, *env_flags, "--", entry["command"], *entry["args"]]
     if not codex_cli:
         return {"status": "manual_step", "path": str(path), "command": command,
                 "steps": "Run this command after installing Codex CLI."}
@@ -205,12 +209,14 @@ def _open_url(url: str) -> None:
         subprocess.run(["xdg-open", url], check=True, timeout=30)
 
 
-def _claude_command(executable: str) -> str:
-    args = ["claude", "mcp", "add", "--scope", "user", SERVER_NAME, "--",
+def _claude_command(executable: str, env: dict[str, str] | None = None) -> str:
+    env_flags = [flag for key, val in (env or {}).items() for flag in ("-e", f"{key}={val}")]
+    args = ["claude", "mcp", "add", "--scope", "user", *env_flags, SERVER_NAME, "--",
             executable, "-m", "memty", "mcp"]
+    cmd_index = len(args) - 4
     if os.name == "nt":
         # PowerShell single-quoted strings treat two quotes as one literal quote.
-        return " ".join("'" + arg.replace("'", "''") + "'" if index >= 6 else arg
+        return " ".join("'" + arg.replace("'", "''") + "'" if index >= cmd_index else arg
                         for index, arg in enumerate(args))
     return shlex.join(args)
 
@@ -227,7 +233,8 @@ def _manual(name: str, path: Path, entry: dict) -> dict:
 
 
 def _connect_claude_code(path: Path, entry: dict, claude_cli: str | None, dry_run: bool) -> dict:
-    manual = _claude_command(entry["command"])
+    env_flags = [flag for key, val in (entry.get("env") or {}).items() for flag in ("-e", f"{key}={val}")]
+    manual = _claude_command(entry["command"], entry.get("env"))
     result = {"path": str(path), "method": "claude mcp add"}
     current = _current_entry(path)
     if _matches(current, entry):
@@ -243,7 +250,7 @@ def _connect_claude_code(path: Path, entry: dict, claude_cli: str | None, dry_ru
         return {**result, "status": "would_add"}
     try:
         # Claude Code's own CLI validates and saves its settings; Memty never edits the file.
-        proc = subprocess.run([claude_cli, "mcp", "add", "--scope", "user", SERVER_NAME, "--",
+        proc = subprocess.run([claude_cli, "mcp", "add", "--scope", "user", *env_flags, SERVER_NAME, "--",
                                entry["command"], *entry["args"]],
                               capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError) as error:
@@ -280,7 +287,8 @@ def _connect_cursor(path: Path, entry: dict, dry_run: bool, open_links: bool) ->
 def connect_clients(paths: dict[str, Path] | None = None, *, dry_run: bool = False,
                     clients: list[str] | None = None, claude_cli: str | None | bool = True,
                     codex_cli: str | None | bool = True, code_cli: str | None | bool = True,
-                    executable: str | None = None, open_links: bool = True) -> dict:
+                    executable: str | None = None, open_links: bool = True,
+                    direct_writes: bool = False) -> dict:
     """Connect detected clients through their own installers; never write their files.
 
     ``claude_cli=True`` looks the ``claude`` executable up on PATH; pass a path
@@ -295,7 +303,7 @@ def connect_clients(paths: dict[str, Path] | None = None, *, dry_run: bool = Fal
     claude_cli = claude_cli or None
     codex_cli = codex_cli or None
     code_cli = code_cli or None
-    entry = server_entry(executable)
+    entry = server_entry(executable, direct_writes=direct_writes)
     wanted = {name.casefold() for name in clients} if clients else None
     results = {}
     for name, path in (paths if paths is not None else client_paths()).items():
@@ -332,9 +340,10 @@ def connect_clients(paths: dict[str, Path] | None = None, *, dry_run: bool = Fal
         next_step = "Memty is already connected; no changes were needed."
     return {
         "dry_run": dry_run,
+        "direct_writes": direct_writes,
         "clients": results,
         "server_entry": {SERVER_NAME: entry},
-        "manual_claude_code_command": _claude_command(entry["command"]),
+        "manual_claude_code_command": _claude_command(entry["command"], entry.get("env")),
         "note": "Memty never writes client settings files. Changes are made by each client's own installer or by you.",
         "next_step": next_step,
     }
