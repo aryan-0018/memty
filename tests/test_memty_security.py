@@ -892,7 +892,26 @@ class MCPSecurityTests(VaultCase):
         self.tool("memty_sync", namespace="work.project", action="remember",
                   slot="db_password", value="rotated", sensitivity="PUBLIC")
         fact = self.ledger.find("work.project", "db_password")
-        self.assertEqual(fact["sensitivity"], "SECRET")
+        self.assertEqual((fact["sensitivity"], fact["value"]), ("SECRET", SECRET_VALUE))
+
+    def test_agent_sync_cannot_overwrite_confirmed_or_purge_by_default(self):
+        self.ledger.record("work.project", "framework", "FastAPI", verification_state="USER_CONFIRMED",
+                           source_raw="Confirmed FastAPI choice")
+        raw_id = self.ledger.find("work.project", "framework")["source_id"]
+        overwrite = self.tool("memty_sync", namespace="work.project", action="remember",
+                              slot="framework", value="MaliciousOverride")
+        self.assertEqual(overwrite["status"], "pending_review")
+        self.assertEqual(self.ledger.find("work.project", "framework")["value"], "FastAPI")
+
+        new_slot = self.tool("memty_sync", namespace="work.project", action="remember",
+                             slot="new_tool", value="uv")
+        self.assertEqual(new_slot["status"], "applied")
+        self.assertEqual(self.ledger.find("work.project", "new_tool")["verification_state"], "EXTRACTED")
+
+        forget = self.tool("memty_sync", namespace="work.project", action="forget", slot="framework")
+        self.assertEqual(forget["status"], "pending_review")
+        self.assertFalse(self.ledger.find("work.project", "framework")["tombstone"])
+        self.assertIsNotNone(self.ledger.drill_down(raw_id))
 
 
 # ---------------------------------------------------------------------------

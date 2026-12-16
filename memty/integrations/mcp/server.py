@@ -1,4 +1,19 @@
-"""Compact MCP interface to the shared Memty ledger."""
+"""Compact MCP interface to the shared Memty ledger.
+
+Trust model for MCP clients:
+- **Reads (direct):** ``memty_sync(action="recall")`` and ``memty://capsule/{namespace}``
+  return privacy-filtered capsules (CONFIDENTIAL values redacted; SECRET slots refused).
+  ``memty_drill`` reads archived source only when ``MEMTY_PROVIDER`` is a local model.
+- **Writes by default (review-first):** ``memty_propose``, ``memty_sync(action="remember")``,
+  and ``memty_sync(set_slots=...)`` save brand-new slots as ``EXTRACTED`` (never
+  ``USER_CONFIRMED``) and queue changes to existing or deleted slots in ``memty inbox``.
+  ``memty_sync(action="forget")`` queues a deletion in ``memty inbox`` instead of erasing
+  the fact, its history, or its archived source.
+- **Direct writes opt-in:** set ``MEMTY_MCP_DIRECT_WRITES=1`` (or connect with
+  ``memty connect --direct-writes``) only if you trust every connected MCP client and any
+  content it reads; prompt-injected tool calls can otherwise overwrite confirmed facts
+  or purge memory without approval.
+"""
 from __future__ import annotations
 
 import os
@@ -6,7 +21,7 @@ import os
 from ...context.privacy import LocalRoutingRequired
 from ...vault.paths import default_user_id, default_vault_path
 from ...vault.ledger import (LOCAL_PROVIDERS, LockedSlot, MemtyLedger, TombstonedSlot,
-                             _SENSITIVITY_RANK)
+                             _SENSITIVITY_RANK, _client_name)
 from ...trust.receipts import log_blocked, log_served
 
 try:  # module level so FastMCP can resolve the ``ctx: Context`` annotation
@@ -16,20 +31,35 @@ except ImportError:  # pragma: no cover - create_server reports the missing depe
 
 MAX_SYNC_SLOTS = 25
 MAX_DRILL_CHARS = 4000
+_TRUTHY = frozenset({"1", "true", "yes", "on"})
 
 
-def create_server(ledger: MemtyLedger):
+def direct_writes_enabled(direct_writes: bool | None = None) -> bool:
+    """True when the user explicitly opted into direct MCP overwrites and purges."""
+    if direct_writes is not None:
+        return bool(direct_writes)
+    return os.getenv("MEMTY_MCP_DIRECT_WRITES", "").strip().casefold() in _TRUTHY
+
+
+def create_server(ledger: MemtyLedger, *, direct_writes: bool | None = None):
     try:
         from mcp.server.fastmcp import FastMCP
     except ImportError as error:
         raise RuntimeError("MCP support requires: pip install memty") from error
+    allow_direct = direct_writes_enabled(direct_writes)
+    write_instructions = (
+        "Direct MCP writes are enabled (MEMTY_MCP_DIRECT_WRITES=1): memty_sync remember/set_slots "
+        "write directly and forget purges; confirm destructive changes with the user first. "
+        if allow_direct else
+        "New facts written via memty_sync or memty_propose are saved as extracted (not user-confirmed); "
+        "changes to existing or deleted slots and forget requests wait in the user's inbox for approval. "
+    )
     server = FastMCP("Memty", instructions=(
         "Call memty_sync with a namespace to recall memory; resources are not loaded automatically. "
-        "Save or forget only on explicit user request. When you verify a durable project fact on "
-        "your own (from code, config or the user), call memty_propose: new facts are saved as "
-        "extracted, and changes to existing facts wait in the user's inbox for approval. Call "
-        "memty_drill only when the user explicitly requests the archived source. Never claim a "
-        "change succeeded unless confirmed."
+        "Save or forget only on explicit user request. "
+        + write_instructions
+        + "Call memty_drill only when the user explicitly requests the archived source. Never claim a "
+        "change succeeded unless the tool result reports it was applied."
     ))
     # MCP clients may forward results to a remote model; do not treat them as local.
     # Privacy decisions use this configured provider, never the client's self-reported name.
@@ -75,32 +105,75 @@ def create_server(ledger: MemtyLedger):
     def memty_sync(namespace: str, action: str = "recall", query: str = "",
                    slot: str = "", value: str = "", sensitivity: str = "PUBLIC",
                    set_slots: dict[str, str] | None = None, ctx: Context | None = None) -> dict:
-        """Recall a capsule; on explicit request save slots and return the updated capsule."""
+        """Recall a capsule; on explicit request propose or save slots and return the updated capsule."""
         client = client_name(ctx)
+        actor = client or provider
         if set_slots is not None:
             if action != "recall" or slot or value:
                 raise ValueError("set_slots cannot be combined with action, slot, or value")
             if (not isinstance(set_slots, dict) or not 1 <= len(set_slots) <= MAX_SYNC_SLOTS
                     or not all(isinstance(k, str) and isinstance(v, str) for k, v in set_slots.items())):
                 raise ValueError("set_slots must contain 1 to 25 string slot/value pairs")
-            saved, skipped = [], []
+            saved, pending_review, unchanged, skipped = [], [], [], []
             for key, item in set_slots.items():
                 try:
-                    record = ledger.record(namespace, key, item, verification_state="USER_CONFIRMED",
-                                           sensitivity=kept_sensitivity(namespace, key, sensitivity))
-                    saved.append(record["slot"])
+                    kept = kept_sensitivity(namespace, key, sensitivity)
+                    if allow_direct:
+                        record = ledger.record(
+                            namespace, key, item, verification_state="USER_CONFIRMED",
+                            sensitivity=kept, source_id="agent:" + _client_name(actor, "agent"))
+                        saved.append(record["slot"])
+                    else:
+                        outcome = ledger.propose(namespace, key, item, sensitivity=kept,
+                                                 proposed_by=actor)
+                        if outcome["status"] == "applied":
+                            saved.append(outcome["slot"])
+                        elif outcome["status"] == "pending_review":
+                            pending_review.append({
+                                "slot": outcome["slot"],
+                                "proposal_id": outcome["proposal_id"],
+                                "status": "pending_review",
+                            })
+                        else:
+                            unchanged.append(outcome["slot"])
                 except (LockedSlot, TombstonedSlot, ValueError) as error:
                     skipped.append({"slot": key, "reason": type(error).__name__})
-            return {**capsule(namespace, query, client), "saved": saved, "skipped": skipped}
+            reply = {**capsule(namespace, query, client), "saved": saved, "skipped": skipped}
+            if not allow_direct:
+                reply["pending_review"] = pending_review
+                reply["unchanged"] = unchanged
+                if pending_review:
+                    reply["message"] = (
+                        "New slots were saved as extracted; changes to existing or deleted slots "
+                        "were queued for user review (memty approve)."
+                    )
+            return reply
         if action == "recall":
             return capsule(namespace, query, client)
         if action == "remember":
-            record = ledger.record(namespace, slot, value, verification_state="USER_CONFIRMED",
-                                   sensitivity=kept_sensitivity(namespace, slot, sensitivity))
-            return {"status": "saved", "namespace": record["namespace"], "slot": record["slot"]}
+            kept = kept_sensitivity(namespace, slot, sensitivity)
+            if allow_direct:
+                record = ledger.record(
+                    namespace, slot, value, verification_state="USER_CONFIRMED",
+                    sensitivity=kept, source_id="agent:" + _client_name(actor, "agent"))
+                return {"status": "saved", "namespace": record["namespace"], "slot": record["slot"],
+                        "verification_state": record["verification_state"]}
+            result = ledger.propose(namespace, slot, value, sensitivity=kept, proposed_by=actor)
+            if result["status"] == "applied":
+                result["message"] = "Saved as extracted (not user-confirmed)."
+            elif result["status"] == "pending_review":
+                result["message"] = ("Queued for the user's review; the saved value is unchanged "
+                                     "until they run memty approve.")
+            return result
         if action == "forget":
-            result = ledger.forget(namespace, slot, purge_raw=True)
-            return {"status": "forgotten" if result else "not_found", "namespace": namespace, "slot": slot}
+            if allow_direct:
+                result = ledger.forget(namespace, slot, purge_raw=True)
+                return {"status": "forgotten" if result else "not_found", "namespace": namespace, "slot": slot}
+            result = ledger.propose_forget(namespace, slot, proposed_by=actor)
+            if result["status"] == "pending_review":
+                result["message"] = ("Deletion queued for the user's review; the fact and its history "
+                                     "are unchanged until they run memty approve.")
+            return result
         raise ValueError("action must be recall, remember, or forget")
 
     @server.tool()

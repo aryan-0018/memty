@@ -41,6 +41,30 @@ class ClientSetupTests(unittest.TestCase):
                                                      "command": "/python", "args": ["-m", "memty", "mcp"]})
             self.assertFalse(any(path.exists() for path in paths.values()))
 
+    def test_connect_direct_writes_opt_in_only_adds_env_when_requested(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = {"Codex CLI": root / "config.toml", "VS Code": root / "mcp.json"}
+            calls = []
+
+            def run(argv, **kwargs):
+                calls.append(argv)
+                if argv[:3] == ["codex", "mcp", "get"]:
+                    return subprocess.CompletedProcess(argv, 1, "", "not found")
+                return subprocess.CompletedProcess(argv, 0, "", "")
+
+            with patch("memty.integrations.mcp.connect.subprocess.run", side_effect=run), \
+                 patch("pathlib.Path.write_text", side_effect=AssertionError("direct config write")):
+                default_report = connect_clients(paths, codex_cli="codex", code_cli="code",
+                                                 claude_cli=None, executable="/python")
+                opt_in_report = connect_clients(paths, codex_cli="codex", code_cli="code",
+                                                claude_cli=None, executable="/python", direct_writes=True)
+            self.assertNotIn("env", default_report["server_entry"]["memty"])
+            self.assertEqual(opt_in_report["server_entry"]["memty"]["env"],
+                             {"MEMTY_MCP_DIRECT_WRITES": "1"})
+            self.assertIn(["codex", "mcp", "add", "memty", "--env", "MEMTY_MCP_DIRECT_WRITES=1",
+                           "--", "/python", "-m", "memty", "mcp"], calls)
+
 
 class MCPDrillTests(unittest.TestCase):
     def test_two_mcp_clients_share_one_daemon_and_vault(self):
@@ -78,7 +102,8 @@ class MCPDrillTests(unittest.TestCase):
             db = Path(tmp) / "ledger.sqlite3"
             with MemtyLedger(db) as ledger:
                 ledger.record("project.api", "decision", "Token bucket", source_raw="A" * 4500)
-            env = dict(os.environ, MEMTY_DB=str(db), MEMTY_PROVIDER="local")
+            env = dict(os.environ, MEMTY_DB=str(db), MEMTY_PROVIDER="local",
+                       MEMTY_MCP_DIRECT_WRITES="1")
 
             async def exercise():
                 params = StdioServerParameters(command=sys.executable, args=["-m", "memty", "mcp"], env=env)
