@@ -16,30 +16,54 @@ on:
       - "next.config.ts"
       - "postcss.config.mjs"
       - "tsconfig.json"
+      - "pyproject.toml"
+      - "scripts/site-version.mjs"
+      - "tests/test_site_version.mjs"
       - ".github/workflows/deploy-pages.yml"
+  # Wait until the release workflow has successfully published to PyPI.
+  workflow_run:
+    workflows: ["Publish to PyPI"]
+    types: [completed]
   workflow_dispatch:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
-  group: pages
+  # Unrelated PR checks must not cancel an active website deployment.
+  group: >-
+    ${{ github.event_name == 'workflow_run' &&
+        (github.event.workflow_run.conclusion != 'success' || github.event.workflow_run.event != 'release') &&
+        format('pages-skipped-{0}', github.run_id) || 'pages' }}
   cancel-in-progress: true
 
 jobs:
   build:
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'release')
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: read
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          # workflow_run must only build trusted website code from main.
+          ref: main
+          persist-credentials: false
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 20
           cache: npm
+
+      - name: Resolve the published Memty version
+        run: |
+          node --test tests/test_site_version.mjs
+          node scripts/site-version.mjs >> "$GITHUB_ENV"
 
       - name: Configure Pages
         id: pages
@@ -60,6 +84,16 @@ jobs:
           PAGES_BASE_PATH: ${{ steps.pages.outputs.base_path }}
           NEXT_TELEMETRY_DISABLED: "1"
 
+      - name: Verify the landing page version
+        run: |
+          node --input-type=module <<'NODE'
+          import { readFileSync } from 'node:fs';
+          const html = readFileSync('out/index.html', 'utf8').replace(/<!--.*?-->/g, '');
+          if (!html.includes(`v${process.env.NEXT_PUBLIC_MEMTY_VERSION} on PyPI`)) {
+            throw new Error('The exported landing page does not show the published version.');
+          }
+          NODE
+
       - name: Upload site
         uses: actions/upload-pages-artifact@v3
         with:
@@ -68,6 +102,9 @@ jobs:
   deploy:
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
