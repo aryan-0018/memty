@@ -32,7 +32,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterator
 
-from .credentials import looks_like_credential
+from .credentials import CREDENTIAL_DETECTOR_VERSION, looks_like_credential
 from .tokens import estimate_tokens, truncate_tokens
 from .vectors import pack_vector, unpack_vector
 
@@ -311,12 +311,18 @@ class MemtyLedger:
                 );
                 CREATE INDEX IF NOT EXISTS context_receipts_recent
                     ON context_receipts(user_id, seq DESC);
+
+                CREATE TABLE IF NOT EXISTS vault_meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
             """)
             proposal_cols = {row[1] for row in db.execute("PRAGMA table_info(fact_proposals)")}
             if "action" not in proposal_cols:
                 db.execute("ALTER TABLE fact_proposals ADD COLUMN action TEXT NOT NULL DEFAULT 'SET'")
             db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             self._fts = self._create_fts(db)
+            self._ensure_credential_scan(db)
 
     @staticmethod
     def _create_fts(db: sqlite3.Connection) -> bool:
@@ -369,6 +375,66 @@ class MemtyLedger:
             # Some minimal Python builds omit FTS5.  Every query has a
             # deterministic SQL fallback, so the vault still works.
             return False
+
+    def _detector_meta_key(self) -> str:
+        return f"credential_detector_version:{self.user_id}"
+
+    def _ensure_credential_scan(self, db: sqlite3.Connection) -> None:
+        meta_key = self._detector_meta_key()
+        row = db.execute("SELECT value FROM vault_meta WHERE key=?", (meta_key,)).fetchone()
+        try:
+            stored = int(row["value"]) if row is not None else 0
+        except (TypeError, ValueError):
+            stored = 0
+        if stored >= CREDENTIAL_DETECTOR_VERSION:
+            return
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT value FROM vault_meta WHERE key=?", (meta_key,)).fetchone()
+        try:
+            stored = int(row["value"]) if row is not None else 0
+        except (TypeError, ValueError):
+            stored = 0
+        if stored < CREDENTIAL_DETECTOR_VERSION:
+            self._rescan_credentials(db)
+        db.execute("COMMIT")
+
+    def _rescan_credentials(self, db: sqlite3.Connection) -> dict[str, Any]:
+        rows = db.execute("""
+            SELECT id, namespace, slot, value, sensitivity
+              FROM atomic_facts
+             WHERE user_id=? AND tombstone=0
+        """, (self.user_id,)).fetchall()
+        escalated_slots: list[str] = []
+        for row in rows:
+            if row["sensitivity"] == "SECRET":
+                continue
+            if looks_like_credential(row["value"], row["slot"]):
+                db.execute("UPDATE atomic_facts SET sensitivity='SECRET' WHERE id=? AND user_id=?",
+                           (row["id"], self.user_id))
+                escalated_slots.append(f"{row['namespace']}.{row['slot']}")
+        db.execute("""
+            INSERT INTO vault_meta(key, value) VALUES(?, ?)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value
+        """, (self._detector_meta_key(), str(CREDENTIAL_DETECTOR_VERSION)))
+        return {
+            "scanned": len(rows),
+            "escalated": len(escalated_slots),
+            "slots": escalated_slots,
+            "detector_version": CREDENTIAL_DETECTOR_VERSION,
+        }
+
+    def rescan_credentials(self) -> dict[str, Any]:
+        """Re-run credential detection over active facts and escalate matches to SECRET.
+
+        Never lowers sensitivity, leaves value, title, version history, and
+        context grouping unchanged, and skips tombstoned facts. Matches are
+        always escalated to SECRET even if previously stored as PUBLIC.
+        """
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            result = self._rescan_credentials(db)
+            db.execute("COMMIT")
+        return result
 
     # ------------------------------------------------------------------
     # Atomic facts
