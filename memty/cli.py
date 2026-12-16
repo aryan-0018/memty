@@ -83,6 +83,8 @@ def _print_connect(report: dict) -> None:
     print("\n  Memty | Connect your assistants")
     if report["dry_run"]:
         print("  Preview only - no changes made")
+    if report.get("direct_writes"):
+        print("  WARNING: direct MCP writes enabled (MEMTY_MCP_DIRECT_WRITES=1); agents can overwrite confirmed facts and purge memory without inbox approval.")
     print()
     for name, item in report["clients"].items():
         status = item["status"]
@@ -267,7 +269,12 @@ def _resolve(args, ledger, approve: bool) -> None:
             print(f"[{proposal_id}] {error}", file=sys.stderr)
             failed = True
             continue
-        if approve:
+        if result.get("action") == "delete":
+            if approve:
+                print(f"[{proposal_id}] approved deletion: {result['namespace']}.{result['slot']} (forgotten)")
+            else:
+                print(f"[{proposal_id}] rejected deletion: {result['namespace']}.{result['slot']} unchanged")
+        elif approve:
             print(f"[{proposal_id}] approved: {result['namespace']}.{result['slot']} = "
                   f"{json.dumps(result['value'], ensure_ascii=False)} (user-confirmed, v{result['version']})")
         else:
@@ -373,6 +380,8 @@ def main() -> None:
                          help="print the Cursor install link instead of opening it")
     connect.add_argument("--client", action="append", choices=["Claude Desktop", "Claude Code", "Codex CLI", "VS Code", "Cursor", "Windsurf"],
                          help="only connect this client (repeatable)")
+    connect.add_argument("--direct-writes", action="store_true",
+                         help="allow MCP agents to overwrite confirmed facts and purge memory directly (less safe)")
 
     serve = commands.add_parser(
         "serve", help="run the localhost bridge for browser assistants (127.0.0.1 only)",
@@ -455,7 +464,8 @@ def main() -> None:
     if args.command == "connect":
         from .integrations.mcp.connect import connect_clients
         results = connect_clients(dry_run=args.dry_run, clients=args.client,
-                                  open_links=not args.no_open)
+                                  open_links=not args.no_open,
+                                  direct_writes=args.direct_writes)
         if args.json:
             _print(results)
         else:

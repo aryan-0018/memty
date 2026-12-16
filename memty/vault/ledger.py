@@ -270,6 +270,7 @@ class MemtyLedger:
                     user_id TEXT NOT NULL,
                     namespace TEXT NOT NULL,
                     slot TEXT NOT NULL,
+                    action TEXT NOT NULL DEFAULT 'SET',
                     value TEXT NOT NULL,
                     previous_value TEXT,
                     previous_state TEXT,
@@ -311,6 +312,9 @@ class MemtyLedger:
                 CREATE INDEX IF NOT EXISTS context_receipts_recent
                     ON context_receipts(user_id, seq DESC);
             """)
+            proposal_cols = {row[1] for row in db.execute("PRAGMA table_info(fact_proposals)")}
+            if "action" not in proposal_cols:
+                db.execute("ALTER TABLE fact_proposals ADD COLUMN action TEXT NOT NULL DEFAULT 'SET'")
             db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             self._fts = self._create_fts(db)
 
@@ -1023,8 +1027,9 @@ class MemtyLedger:
     # ------------------------------------------------------------------
     @staticmethod
     def _proposal(row: sqlite3.Row) -> dict[str, Any]:
+        action = row["action"] if "action" in row.keys() else "SET"
         return {"id": row["id"], "namespace": row["namespace"], "slot": row["slot"],
-                "value": row["value"], "previous_value": row["previous_value"],
+                "action": action, "value": row["value"], "previous_value": row["previous_value"],
                 "previous_state": row["previous_state"], "sensitivity": row["sensitivity"],
                 "proposed_by": row["proposed_by"], "reason": row["reason"],
                 "status": row["status"], "created_at": row["created_at"],
@@ -1058,8 +1063,11 @@ class MemtyLedger:
         base = {"namespace": namespace, "slot": slot, "proposed_by": proposed_by}
 
         current = self.find(namespace, slot)
-        if current and not current["tombstone"] and current["value"] == value:
-            return {**base, "status": "unchanged"}
+        if current and not current["tombstone"]:
+            if _SENSITIVITY_RANK.get(current["sensitivity"], 0) > _SENSITIVITY_RANK.get(sensitivity, 0):
+                sensitivity = current["sensitivity"]
+            if current["value"] == value:
+                return {**base, "status": "unchanged"}
         if current is None:
             try:
                 self.record(namespace, slot, value, verification_state="EXTRACTED",
@@ -1074,7 +1082,7 @@ class MemtyLedger:
             db.execute("BEGIN IMMEDIATE")
             duplicate = db.execute("""
                 SELECT id FROM fact_proposals
-                 WHERE user_id=? AND namespace=? AND slot=? AND value=? AND status='PENDING'
+                 WHERE user_id=? AND namespace=? AND slot=? AND action='SET' AND value=? AND status='PENDING'
             """, (self.user_id, namespace, slot, value)).fetchone()
             if duplicate:
                 db.execute("ROLLBACK")
@@ -1087,9 +1095,9 @@ class MemtyLedger:
             """, (now, self.user_id, namespace, slot))
             deleted = bool(current and current["tombstone"])
             cursor = db.execute("""
-                INSERT INTO fact_proposals(user_id,namespace,slot,value,previous_value,previous_state,
-                                           sensitivity,proposed_by,reason,status,created_at)
-                VALUES(?,?,?,?,?,?,?,?,?,'PENDING',?)
+                INSERT INTO fact_proposals(user_id,namespace,slot,action,value,previous_value,
+                                           previous_state,sensitivity,proposed_by,reason,status,created_at)
+                VALUES(?,?,?,'SET',?,?,?,?,?,?, 'PENDING',?)
             """, (self.user_id, namespace, slot, value,
                   None if not current or deleted else current["value"],
                   "DELETED" if deleted else (current["verification_state"] if current else None),
@@ -1097,6 +1105,43 @@ class MemtyLedger:
             proposal_id = cursor.lastrowid
             db.execute("COMMIT")
         return {**base, "status": "pending_review", "proposal_id": proposal_id}
+
+    def propose_forget(self, namespace: str, slot: str, *, proposed_by: str = "agent",
+                       reason: str = "") -> dict[str, Any]:
+        """Queue a slot deletion for user approval instead of erasing it immediately."""
+        namespace, slot = _normalize_namespace(namespace), _normalize_slot(slot)
+        proposed_by = _client_name(proposed_by, "agent")
+        reason = " ".join(str(reason or "").split())[:200]
+        base = {"namespace": namespace, "slot": slot, "proposed_by": proposed_by}
+
+        current = self.find(namespace, slot)
+        if current is None or current["tombstone"]:
+            return {**base, "status": "not_found"}
+
+        now = _utc_now_ms()
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            duplicate = db.execute("""
+                SELECT id FROM fact_proposals
+                 WHERE user_id=? AND namespace=? AND slot=? AND action='DELETE' AND status='PENDING'
+            """, (self.user_id, namespace, slot)).fetchone()
+            if duplicate:
+                db.execute("ROLLBACK")
+                return {**base, "status": "pending_review", "action": "delete",
+                        "proposal_id": duplicate["id"], "duplicate": True}
+            db.execute("""
+                UPDATE fact_proposals SET status='SUPERSEDED', resolved_at=?
+                 WHERE user_id=? AND namespace=? AND slot=? AND status='PENDING'
+            """, (now, self.user_id, namespace, slot))
+            cursor = db.execute("""
+                INSERT INTO fact_proposals(user_id,namespace,slot,action,value,previous_value,
+                                           previous_state,sensitivity,proposed_by,reason,status,created_at)
+                VALUES(?,?,?,'DELETE','',?,?,?,?,?,'PENDING',?)
+            """, (self.user_id, namespace, slot, current["value"], current["verification_state"],
+                  current["sensitivity"], proposed_by, reason, now))
+            proposal_id = cursor.lastrowid
+            db.execute("COMMIT")
+        return {**base, "status": "pending_review", "action": "delete", "proposal_id": proposal_id}
 
     def proposals(self, *, status: str | None = "PENDING", limit: int = 100) -> list[dict[str, Any]]:
         """List proposals, oldest first (``status=None`` lists every state)."""
@@ -1115,7 +1160,7 @@ class MemtyLedger:
         return [self._proposal(row) for row in rows]
 
     def resolve_proposal(self, proposal_id: int, *, approve: bool) -> dict[str, Any]:
-        """Approve (save as USER_CONFIRMED) or reject one pending proposal."""
+        """Approve or reject one pending proposal."""
         try:
             proposal_id = int(proposal_id)
         except (TypeError, ValueError) as error:
@@ -1127,31 +1172,39 @@ class MemtyLedger:
             raise ValueError(f"proposal {proposal_id} not found")
         if row["status"] != "PENDING":
             raise ValueError(f"proposal {proposal_id} is already {row['status'].lower()}")
+        action = row["action"] if "action" in row.keys() else "SET"
         fact = None
         if approve:
-            current = self.find(row["namespace"], row["slot"])
-            sensitivity = row["sensitivity"]
-            allowed = blocked = None
-            ephemeral = False
-            if current:
-                # Approving a new value never weakens the slot's existing privacy policy.
-                if _SENSITIVITY_RANK[current["sensitivity"]] > _SENSITIVITY_RANK[sensitivity]:
-                    sensitivity = current["sensitivity"]
-                allowed, blocked = current["allowed_providers"], current["blocked_providers"]
-                ephemeral = current["ephemeral_redaction"]
-            fact = self.record(row["namespace"], row["slot"], row["value"],
-                               verification_state="USER_CONFIRMED", sensitivity=sensitivity,
-                               allowed_providers=allowed, blocked_providers=blocked,
-                               ephemeral_redaction=ephemeral,
-                               source_id="agent:" + row["proposed_by"])
-        now = _utc_now_ms()
-        with self._connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            db.execute("UPDATE fact_proposals SET status=?, resolved_at=? WHERE user_id=? AND id=?",
-                       ("APPROVED" if approve else "REJECTED", now, self.user_id, proposal_id))
-            db.execute("COMMIT")
-        result = {"id": proposal_id, "status": "approved" if approve else "rejected",
-                  "namespace": row["namespace"], "slot": row["slot"], "value": row["value"]}
+            if action == "DELETE":
+                self.forget(row["namespace"], row["slot"], purge_raw=False)
+            else:
+                current = self.find(row["namespace"], row["slot"])
+                sensitivity = row["sensitivity"]
+                allowed = blocked = None
+                ephemeral = False
+                if current:
+                    # Approving a new value never weakens the slot's existing privacy policy.
+                    if _SENSITIVITY_RANK[current["sensitivity"]] > _SENSITIVITY_RANK[sensitivity]:
+                        sensitivity = current["sensitivity"]
+                    allowed, blocked = current["allowed_providers"], current["blocked_providers"]
+                    ephemeral = current["ephemeral_redaction"]
+                fact = self.record(row["namespace"], row["slot"], row["value"],
+                                   verification_state="USER_CONFIRMED", sensitivity=sensitivity,
+                                   allowed_providers=allowed, blocked_providers=blocked,
+                                   ephemeral_redaction=ephemeral,
+                                   source_id="agent:" + row["proposed_by"])
+        if not (approve and action == "DELETE"):
+            now = _utc_now_ms()
+            with self._connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                db.execute("UPDATE fact_proposals SET status=?, resolved_at=? WHERE user_id=? AND id=?",
+                           ("APPROVED" if approve else "REJECTED", now, self.user_id, proposal_id))
+                db.execute("COMMIT")
+        result: dict[str, Any] = {
+            "id": proposal_id, "status": "approved" if approve else "rejected",
+            "action": action.lower(), "namespace": row["namespace"], "slot": row["slot"],
+            "value": None if action == "DELETE" else row["value"],
+        }
         if fact is not None:
             result["version"] = fact["version"]
         return result
