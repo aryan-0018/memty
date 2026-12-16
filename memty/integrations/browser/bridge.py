@@ -727,7 +727,7 @@ def _probe_bridge(db, port: int, timeout: float = 1.0) -> tuple[str, dict | None
         id_status, id_body = _loopback_json(
             "GET", port, "/identity", headers={"Authorization": "Bearer " + token}, timeout=timeout)
     except (OSError, http.client.HTTPException, ValueError):
-        return "not_running", None
+        return "identity_unverified", None
     if id_status == HTTPStatus.NOT_FOUND:
         return "older_bridge", None
     if id_status in (HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN) or not isinstance(id_body, dict):
@@ -878,6 +878,14 @@ def stop_background(db) -> dict:
                        f"verification; did not signal PID {pid}. Stop that older bridge process "
                        f"manually, then restart with `memty serve --autostart`.",
         }
+    if status == "identity_unverified":
+        return {
+            "stopped": False,
+            "reason": "identity_unverified",
+            "port": port,
+            "message": f"The service on 127.0.0.1:{port} answered /health, but /identity "
+                       f"verification disconnected or timed out; state preserved and did not signal PID {pid}.",
+        }
     if status in {"foreign_vault", "missing_token", "identity_error"}:
         return {
             "stopped": False,
@@ -917,26 +925,54 @@ def stop_background(db) -> dict:
         }
 
     # Authenticated shutdown via loopback HTTP first; fall back to verified-PID signal
-    # only if the verified bridge does not yet implement POST /shutdown.
-    shutdown_supported = False
+    # only if the verified bridge specifically lacks POST /shutdown (404).
+    req_body = {"instance": identity["instance"]} if identity.get("instance") else {}
     try:
         token = token_path(db).read_text(encoding="utf-8").strip()
-        req_body = {"instance": identity["instance"]} if identity.get("instance") else {}
-        shut_status, _ = _loopback_json(
+        shut_status, shut_body = _loopback_json(
             "POST", port, "/shutdown",
             headers={"Authorization": "Bearer " + token}, body=req_body, timeout=2.0)
-        shutdown_supported = shut_status == HTTPStatus.OK
-    except (OSError, http.client.HTTPException, ValueError):
-        shutdown_supported = False
+    except (OSError, http.client.HTTPException, ValueError) as error:
+        return {
+            "stopped": False,
+            "reason": "shutdown_failed",
+            "port": port,
+            "pid": pid,
+            "message": f"Shutdown request to verified bridge on 127.0.0.1:{port} failed ({error}); "
+                       f"state preserved and did not signal PID {pid}.",
+        }
 
-    if not shutdown_supported:
+    if shut_status == HTTPStatus.NOT_FOUND:
         try:
             os.kill(pid, signal.SIGTERM)
         except OSError:
             return {"stopped": False, "reason": "not_running"}
+    elif shut_status != HTTPStatus.OK:
+        err_code = shut_body.get("error") if isinstance(shut_body, dict) else None
+        reason = "instance_mismatch" if shut_status == HTTPStatus.CONFLICT and err_code == "instance_mismatch" else "shutdown_failed"
+        return {
+            "stopped": False,
+            "reason": reason,
+            "port": port,
+            "pid": pid,
+            "message": f"Bridge on 127.0.0.1:{port} refused shutdown (HTTP {shut_status}); "
+                       f"state preserved and did not signal PID {pid}.",
+        }
 
     deadline = time.monotonic() + 3.0
-    while time.monotonic() < deadline and health(port, timeout=0.3):
+    while time.monotonic() < deadline:
+        if not health(port, timeout=0.3):
+            _unlink_state_if_matches(db, instance=state.get("instance"), pid=pid)
+            return {"stopped": True, "pid": pid}
         time.sleep(0.05)
-    _unlink_state_if_matches(db, instance=state.get("instance"), pid=pid)
-    return {"stopped": True, "pid": pid}
+    if not health(port, timeout=0.3):
+        _unlink_state_if_matches(db, instance=state.get("instance"), pid=pid)
+        return {"stopped": True, "pid": pid}
+    return {
+        "stopped": False,
+        "reason": "shutdown_timeout",
+        "port": port,
+        "pid": pid,
+        "message": f"Shutdown was requested for PID {pid} on 127.0.0.1:{port}, but the bridge "
+                   f"is still healthy after 3 seconds; state preserved.",
+    }

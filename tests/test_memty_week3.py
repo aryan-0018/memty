@@ -929,6 +929,157 @@ class StopBackgroundSafetyTests(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_failed_shutdown_does_not_fallback_to_os_kill_and_preserves_state(self):
+        from http.server import BaseHTTPRequestHandler
+        from memty.integrations.browser.bridge import _write_state, state_path, stop_background, vault_identity
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mine = Path(tmp) / "mine.sqlite3"
+            load_or_create_token(mine)
+            expected_vault = vault_identity(mine)
+            verified_pid = 424242
+
+            class ConflictShutdownBridge(BaseHTTPRequestHandler):
+                shutdown_status = 409
+                shutdown_body = b'{"error":"instance_mismatch","message":"mismatch"}'
+                drop_shutdown = False
+                def log_message(self, *args): pass
+                def do_GET(self):
+                    if self.path == "/health":
+                        body = b'{"ok":true,"service":"memty"}'
+                        self.send_response(200)
+                    elif self.path == "/identity":
+                        body = json.dumps({"vault": expected_vault, "user": "local",
+                                           "pid": verified_pid, "instance": "inst-1"}).encode()
+                        self.send_response(200)
+                    else:
+                        body = b'{"error":"not_found"}'
+                        self.send_response(404)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                def do_POST(self):
+                    if self.drop_shutdown:
+                        self.connection.close()
+                        return
+                    self.send_response(self.shutdown_status)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(self.shutdown_body)))
+                    self.end_headers()
+                    self.wfile.write(self.shutdown_body)
+
+            srv, port = self._start_stub(ConflictShutdownBridge)
+            try:
+                _write_state(mine, {"pid": verified_pid, "port": port,
+                                    "vault": expected_vault, "instance": "inst-1"})
+                with patch("memty.integrations.browser.bridge.os.kill",
+                           side_effect=AssertionError("os.kill must not be called on 409")):
+                    res = stop_background(mine)
+                self.assertEqual((res["stopped"], res["reason"]), (False, "instance_mismatch"))
+                self.assertTrue(state_path(mine).exists())
+
+                ConflictShutdownBridge.shutdown_status = 500
+                ConflictShutdownBridge.shutdown_body = b'{"error":"internal_error"}'
+                with patch("memty.integrations.browser.bridge.os.kill",
+                           side_effect=AssertionError("os.kill must not be called on 500")):
+                    res = stop_background(mine)
+                self.assertEqual((res["stopped"], res["reason"]), (False, "shutdown_failed"))
+                self.assertTrue(state_path(mine).exists())
+
+                ConflictShutdownBridge.drop_shutdown = True
+                with patch("memty.integrations.browser.bridge.os.kill",
+                           side_effect=AssertionError("os.kill must not be called on disconnect")):
+                    res = stop_background(mine)
+                self.assertEqual((res["stopped"], res["reason"]), (False, "shutdown_failed"))
+                self.assertTrue(state_path(mine).exists())
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_shutdown_timeout_preserves_state_and_reports_incomplete(self):
+        from http.server import BaseHTTPRequestHandler
+        from memty.integrations.browser.bridge import _write_state, state_path, stop_background, vault_identity
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mine = Path(tmp) / "mine.sqlite3"
+            load_or_create_token(mine)
+            expected_vault = vault_identity(mine)
+            verified_pid = 424242
+
+            class SlowShutdownBridge(BaseHTTPRequestHandler):
+                def log_message(self, *args): pass
+                def do_GET(self):
+                    if self.path == "/health":
+                        body = b'{"ok":true,"service":"memty"}'
+                        self.send_response(200)
+                    elif self.path == "/identity":
+                        body = json.dumps({"vault": expected_vault, "user": "local",
+                                           "pid": verified_pid, "instance": "inst-1"}).encode()
+                        self.send_response(200)
+                    else:
+                        body = b'{"error":"not_found"}'
+                        self.send_response(404)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                def do_POST(self):
+                    body = b'{"stopping":true}'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+            srv, port = self._start_stub(SlowShutdownBridge)
+            try:
+                _write_state(mine, {"pid": verified_pid, "port": port,
+                                    "vault": expected_vault, "instance": "inst-1"})
+                with patch("memty.integrations.browser.bridge.os.kill",
+                           side_effect=AssertionError("os.kill must not be called")), \
+                        patch("memty.integrations.browser.bridge.time.monotonic",
+                              side_effect=[0.0, 5.0]):
+                    res = stop_background(mine)
+                self.assertEqual((res["stopped"], res["reason"]), (False, "shutdown_timeout"))
+                self.assertTrue(state_path(mine).exists())
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_identity_disconnect_preserves_state_and_returns_verification_error(self):
+        from http.server import BaseHTTPRequestHandler
+        from memty.integrations.browser.bridge import _write_state, state_path, stop_background, vault_identity
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mine = Path(tmp) / "mine.sqlite3"
+            load_or_create_token(mine)
+
+            class FlakyIdentityBridge(BaseHTTPRequestHandler):
+                def log_message(self, *args): pass
+                def do_GET(self):
+                    if self.path == "/health":
+                        body = b'{"ok":true,"service":"memty"}'
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                    else:
+                        self.connection.close()
+
+            srv, port = self._start_stub(FlakyIdentityBridge)
+            try:
+                _write_state(mine, {"pid": 999999, "port": port, "vault": vault_identity(mine)})
+                with patch("memty.integrations.browser.bridge.os.kill",
+                           side_effect=AssertionError("os.kill must not be called on /identity disconnect")):
+                    res = stop_background(mine)
+                self.assertEqual((res["stopped"], res["reason"]), (False, "identity_unverified"))
+                self.assertTrue(state_path(mine).exists())
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
