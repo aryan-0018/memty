@@ -16,7 +16,7 @@
   "dependencies": {
     "@google/generative-ai": "^0.5.0",
     "dotenv": "^16.6.1",
-    "next": "^15.5.25",
+    "next": "^15.5.31",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "three": "^0.170.0"
@@ -27,9 +27,14 @@
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "@types/three": "^0.170.0",
-    "postcss": "^8.5.0",
+    "postcss": "^8.5.31",
     "tailwindcss": "^4.3.3",
     "typescript": "^5.9.3"
   },
-  "type": "module"
+  "type": "module",
+  "overrides": {
+    "next": {
+      "postcss": "$postcss"
+    }
+  }
 }
